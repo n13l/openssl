@@ -21548,6 +21548,178 @@ end:
 
 OPT_TEST_DECLARE_USAGE("certfile privkeyfile srpvfile tmpfile provider config dhfile\n")
 
+static int ex_data_register(EX_CALLS *ctx, EX_CALLS *ssl, EX_CALLS *session)
+{
+    return ex_calls_register(CRYPTO_EX_INDEX_SSL_CTX, ctx)
+        && ex_calls_register(CRYPTO_EX_INDEX_SSL, ssl)
+        && ex_calls_register(CRYPTO_EX_INDEX_SSL_SESSION, session);
+}
+
+/* Whether both sides of a connection have a value, or neither if |want| is 0 */
+static int ex_data_check(const SSL *serverssl, const SSL *clientssl,
+    const EX_CALLS *ctx, const EX_CALLS *ssl, const EX_CALLS *session, int want)
+{
+    const SSL *s[2];
+    int i;
+
+    s[0] = serverssl;
+    s[1] = clientssl;
+    for (i = 0; i < 2; i++)
+        if (!TEST_int_eq(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(s[i]), ctx->idx)
+                    != NULL,
+                want)
+            || !TEST_int_eq(SSL_get_ex_data(s[i], ssl->idx) != NULL, want)
+            || !TEST_int_eq(SSL_SESSION_get_ex_data(SSL_get_session(s[i]),
+                                session->idx)
+                    != NULL,
+                want))
+            return 0;
+    return 1;
+}
+
+/*
+ * The ex_data callbacks of SSL_CTX, SSL and SSL_SESSION run for every object
+ * of a connection, of the copies of its session and of its resumption.
+ * Tests 0-3: the indexes are registered after the handshake
+ * Tests 4-7: the indexes are registered before any of the objects exist
+ * Each with TLSv1.3, TLSv1.2, DTLSv1.3 and DTLSv1.2.
+ *
+ * The first one that runs registers the first index for SSL. This is the last
+ * test of this program, so that the others run without one.
+ */
+static int test_ex_data_callbacks(int idx)
+{
+    static const int versions[] = {
+        TLS1_3_VERSION, TLS1_2_VERSION, DTLS1_3_VERSION, DTLS1_2_VERSION
+    };
+    SSL_CTX *sctx = NULL, *cctx = NULL;
+    SSL *serverssl = NULL, *clientssl = NULL, *dupssl = NULL;
+    SSL_SESSION *sess = NULL;
+    EX_CALLS ctx = { 0 }, ssl = { 0 }, session = { 0 };
+    int version = versions[idx % 4];
+    int dtls = version == DTLS1_3_VERSION || version == DTLS1_2_VERSION;
+    int tls13 = version == TLS1_3_VERSION || version == DTLS1_3_VERSION;
+    int late = idx < 4, testresult = 0, i, written = 0;
+    int *val;
+    char buf[1];
+
+#ifdef OSSL_NO_USABLE_TLS1_3
+    if (version == TLS1_3_VERSION)
+        return TEST_skip("TLSv1.3 is not usable");
+#endif
+#ifdef OPENSSL_NO_TLS1_2
+    if (version == TLS1_2_VERSION)
+        return TEST_skip("TLSv1.2 is disabled");
+#endif
+#ifdef OSSL_NO_USABLE_DTLS1_3
+    if (version == DTLS1_3_VERSION)
+        return TEST_skip("DTLSv1.3 is not usable");
+#endif
+#ifdef OPENSSL_NO_DTLS1_2
+    if (version == DTLS1_2_VERSION)
+        return TEST_skip("DTLSv1.2 is disabled");
+#endif
+
+    if (!late && !ex_data_register(&ctx, &ssl, &session))
+        goto end;
+    if (!TEST_true(create_ssl_ctx_pair(libctx,
+            dtls ? DTLS_server_method() : TLS_server_method(),
+            dtls ? DTLS_client_method() : TLS_client_method(),
+            version, version, &sctx, &cctx, cert, privkey))
+        || !TEST_true(create_ssl_objects(sctx, cctx, &serverssl, &clientssl,
+            NULL, NULL))
+        || !TEST_true(create_ssl_connection(serverssl, clientssl,
+            SSL_ERROR_NONE)))
+        goto end;
+    if (late && !ex_data_register(&ctx, &ssl, &session))
+        goto end;
+    /* Objects from before the registration have no value */
+    if (!ex_data_check(serverssl, clientssl, &ctx, &ssl, &session, !late))
+        goto end;
+
+    if (tls13) {
+        /* Another ticket makes both sides continue with a copy of the session */
+        val = SSL_SESSION_get_ex_data(SSL_get_session(serverssl), session.idx);
+        if (val != NULL)
+            *val = 42;
+        session.copied = 0;
+        if (!TEST_true(SSL_new_session_ticket(serverssl)))
+            goto end;
+        for (i = 0; i < 10; i++) {
+            if (!written)
+                written = SSL_write(serverssl, "x", 1) == 1;
+            if (SSL_read(clientssl, buf, sizeof(buf)) == 1)
+                break;
+            /* With DTLS the server may have to process an ACK; there is no data */
+            if (!TEST_int_le(SSL_read(serverssl, buf, sizeof(buf)), 0))
+                goto end;
+        }
+        if (!TEST_int_lt(i, 10)
+            || !TEST_int_ge(session.copied, late ? 0 : 2)
+            || !TEST_ptr(SSL_SESSION_get_ex_data(SSL_get_session(clientssl),
+                session.idx)))
+            goto end;
+        val = SSL_SESSION_get_ex_data(SSL_get_session(serverssl), session.idx);
+        if (!TEST_ptr(val) || !TEST_int_eq(*val, late ? 0 : 42))
+            goto end;
+    }
+
+    /* Resume the session */
+    if (!TEST_ptr(sess = SSL_get1_session(clientssl)))
+        goto end;
+    shutdown_ssl_connection(serverssl, clientssl);
+    serverssl = clientssl = NULL;
+    if (!TEST_true(create_ssl_objects(sctx, cctx, &serverssl, &clientssl,
+            NULL, NULL))
+        || !TEST_true(SSL_set_session(clientssl, sess))
+        || !TEST_true(create_ssl_connection(serverssl, clientssl,
+            SSL_ERROR_NONE))
+        || !TEST_true(SSL_session_reused(clientssl))
+        || !TEST_ptr(SSL_get_ex_data(serverssl, ssl.idx))
+        || !TEST_ptr(SSL_get_ex_data(clientssl, ssl.idx))
+        || !TEST_ptr(SSL_SESSION_get_ex_data(SSL_get_session(serverssl),
+            session.idx)))
+        goto end;
+    shutdown_ssl_connection(serverssl, clientssl);
+    serverssl = clientssl = NULL;
+
+    /* SSL_dup() copies an SSL only before its handshake */
+    if (!TEST_ptr(clientssl = SSL_new(cctx))
+        || !TEST_ptr(val = SSL_get_ex_data(clientssl, ssl.idx)))
+        goto end;
+    *val = 43;
+    if (!TEST_ptr(dupssl = SSL_dup(clientssl))
+        || !TEST_ptr_ne(dupssl, clientssl)
+        || !TEST_int_eq(ssl.copied, 1)
+        || !TEST_ptr(val = SSL_get_ex_data(dupssl, ssl.idx))
+        || !TEST_ptr_ne(val, SSL_get_ex_data(clientssl, ssl.idx))
+        || !TEST_int_eq(*val, 43))
+        goto end;
+
+    testresult = 1;
+end:
+    SSL_free(dupssl);
+    SSL_free(serverssl);
+    SSL_free(clientssl);
+    SSL_SESSION_free(sess);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+    /* Every value has been freed, and so has every object without one */
+    if (!TEST_int_eq(ctx.freed, ctx.created)
+        || !TEST_int_eq(ssl.freed, ssl.created)
+        || !TEST_int_eq(session.freed, session.created)
+        || (testresult
+            && (!TEST_int_eq(ctx.freed, late ? 0 : 2)
+                || !TEST_int_eq(ctx.freed_without_value, late ? 2 : 0)
+                || !TEST_int_eq(ssl.freed_without_value, late ? 2 : 0)
+                || !TEST_int_eq(session.freed_without_value > 0, late))))
+        testresult = 0;
+    ex_calls_unregister(CRYPTO_EX_INDEX_SSL_CTX, &ctx);
+    ex_calls_unregister(CRYPTO_EX_INDEX_SSL, &ssl);
+    ex_calls_unregister(CRYPTO_EX_INDEX_SSL_SESSION, &session);
+    return testresult;
+}
+
 int setup_tests(void)
 {
     char *modulename;
@@ -21999,6 +22171,8 @@ int setup_tests(void)
 #if !defined(OSSL_NO_USABLE_TLS1_3)
     ADD_TEST(test_grease);
 #endif
+    /* Keep last, it registers an ex_data index for SSL */
+    ADD_ALL_TESTS(test_ex_data_callbacks, 8);
     return 1;
 
 err:

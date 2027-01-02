@@ -11,7 +11,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
 
+#include "internal/cryptlib.h"
 #include "testutil.h"
 
 static long saved_argl;
@@ -312,8 +314,178 @@ err:
     return res;
 }
 
+static int late_new, late_free;
+static void *late_freed;
+
+static void exnew_late(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+    int idx, long argl, void *argp)
+{
+    late_new++;
+}
+
+static void exfree_late(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+    int idx, long argl, void *argp)
+{
+    late_free++;
+    late_freed = ptr;
+}
+
+/*
+ * An object that was created when its class had no index at all is still
+ * freed with the callbacks of an index that was registered afterwards. The
+ * class is one that nothing else in this program registers an index for.
+ */
+static int test_exdata_first_index(void)
+{
+    CRYPTO_EX_DATA before, after;
+    int idx, obj = 0, ok = 0;
+
+    if (!TEST_true(CRYPTO_new_ex_data(CRYPTO_EX_INDEX_DSA, &obj, &before)))
+        return 0;
+    /* Index 0 can be used without registration, and is freed without it */
+    if (!TEST_true(CRYPTO_set_ex_data(&before, 0, &obj))
+        || !TEST_ptr_eq(CRYPTO_get_ex_data(&before, 0), &obj))
+        goto end;
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_DSA, &obj, &before);
+    if (!TEST_ptr_null(CRYPTO_get_ex_data(&before, 0))
+        || !TEST_true(CRYPTO_new_ex_data(CRYPTO_EX_INDEX_DSA, &obj, &before)))
+        return 0;
+
+    idx = CRYPTO_get_ex_new_index(CRYPTO_EX_INDEX_DSA, 0, NULL, exnew_late,
+        NULL, exfree_late);
+    if (!TEST_int_gt(idx, 0)
+        || !TEST_true(CRYPTO_set_ex_data(&before, idx, &late_new))
+        || !TEST_true(CRYPTO_new_ex_data(CRYPTO_EX_INDEX_DSA, &obj, &after)))
+        goto end;
+    ok = TEST_int_eq(late_new, 1);
+
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_DSA, &obj, &after);
+    if (!TEST_int_eq(late_free, 1) || !TEST_ptr_null(late_freed))
+        ok = 0;
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_DSA, &obj, &before);
+    if (!TEST_int_eq(late_free, 2) || !TEST_ptr_eq(late_freed, &late_new))
+        ok = 0;
+
+    /* Without the index, objects can still be created and freed */
+    if (!TEST_true(CRYPTO_free_ex_index(CRYPTO_EX_INDEX_DSA, idx))
+        || !TEST_true(CRYPTO_new_ex_data(CRYPTO_EX_INDEX_DSA, &obj, &after)))
+        return 0;
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_DSA, &obj, &after);
+    if (!TEST_int_eq(late_new, 1) || !TEST_int_eq(late_free, 2))
+        ok = 0;
+    return ok;
+end:
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_DSA, &obj, &before);
+    return 0;
+}
+
+/* More than the callbacks are copied for on the stack */
+#define MANY_INDEXES 12
+
+static int many_idx[MANY_INDEXES];
+static int many_new, many_dup, many_free, many_dup_fails, many_order_ok;
+
+/* A permutation of 0..MANY_INDEXES - 1, so that the priorities are not sorted */
+static int many_priority(int i)
+{
+    return (i * 5) % MANY_INDEXES;
+}
+
+static void exnew_many(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+    int idx, long argl, void *argp)
+{
+    /* In the order of the registration */
+    if (!TEST_long_eq(argl, many_new) || !TEST_int_eq(idx, many_idx[argl])
+        || !TEST_true(CRYPTO_set_ex_data(ad, idx, &many_idx[argl])))
+        many_order_ok = 0;
+    many_new++;
+}
+
+static int exdup_many(CRYPTO_EX_DATA *to, const CRYPTO_EX_DATA *from,
+    void **from_d, int idx, long argl, void *argp)
+{
+    if (!TEST_ptr_eq(*from_d, &many_idx[argl]))
+        many_order_ok = 0;
+    many_dup++;
+    return !many_dup_fails;
+}
+
+static void exfree_many(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+    int idx, long argl, void *argp)
+{
+    /* The highest priority first */
+    if (!TEST_int_eq(many_priority((int)argl), MANY_INDEXES - 1 - many_free)
+        || !TEST_ptr_eq(ptr, &many_idx[argl]))
+        many_order_ok = 0;
+    many_free++;
+}
+
+/*
+ * All callbacks of a class with many indexes are called, those that free in
+ * the order of their priority. The class is one that nothing else in this
+ * program registers an index for.
+ */
+static int test_exdata_many_indexes(void)
+{
+    CRYPTO_EX_DATA from, to;
+    int i, obj = 0, ok = 0;
+
+    many_order_ok = 1;
+    for (i = 0; i < MANY_INDEXES; i++) {
+        many_idx[i] = ossl_crypto_get_ex_new_index_ex(NULL,
+            CRYPTO_EX_INDEX_EC_KEY, i, NULL, exnew_many, exdup_many,
+            exfree_many, many_priority(i));
+        if (!TEST_int_eq(many_idx[i], i + 1))
+            return 0;
+    }
+
+    if (!TEST_true(CRYPTO_new_ex_data(CRYPTO_EX_INDEX_EC_KEY, &obj, &from)))
+        return 0;
+    ok = TEST_int_eq(many_new, MANY_INDEXES)
+        && TEST_true(CRYPTO_set_ex_data(&from, 0, &obj));
+    many_new = 0;
+    if (!TEST_true(CRYPTO_new_ex_data(CRYPTO_EX_INDEX_EC_KEY, &obj, &to))) {
+        CRYPTO_free_ex_data(CRYPTO_EX_INDEX_EC_KEY, &obj, &from);
+        return 0;
+    }
+    ok = ok
+        && TEST_true(CRYPTO_dup_ex_data(CRYPTO_EX_INDEX_EC_KEY, &to, &from))
+        && TEST_int_eq(many_dup, MANY_INDEXES)
+        && TEST_ptr_eq(CRYPTO_get_ex_data(&to, 0), &obj);
+
+    /* A callback that fails stops the copying */
+    many_dup = 0;
+    many_dup_fails = 1;
+    ok = ok
+        && TEST_false(CRYPTO_dup_ex_data(CRYPTO_EX_INDEX_EC_KEY, &to, &from))
+        && TEST_int_eq(many_dup, 1);
+
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_EC_KEY, &obj, &from);
+    ok = ok && TEST_int_eq(many_free, MANY_INDEXES);
+    many_free = 0;
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_EC_KEY, &obj, &to);
+    return ok && TEST_int_eq(many_free, MANY_INDEXES)
+        && TEST_true(many_order_ok);
+}
+
+/* A class that does not exist is an error, not one without an index */
+static int test_exdata_bad_class(void)
+{
+    CRYPTO_EX_DATA ad;
+    int obj = 0;
+
+    if (!TEST_false(CRYPTO_new_ex_data(-1, &obj, &ad))
+        || !TEST_false(CRYPTO_new_ex_data(CRYPTO_EX_INDEX__COUNT, &obj, &ad)))
+        return 0;
+    ERR_clear_error();
+    return 1;
+}
+
 int setup_tests(void)
 {
     ADD_TEST(test_exdata);
+    ADD_TEST(test_exdata_first_index);
+    ADD_TEST(test_exdata_bad_class);
+    ADD_TEST(test_exdata_many_indexes);
     return 1;
 }

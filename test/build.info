@@ -156,7 +156,7 @@ IF[{- !$disabled{tests} -}]
 
   SOURCE[exdatatest]=exdatatest.c
   INCLUDE[exdatatest]=../include ../apps/include
-  DEPEND[exdatatest]=../libcrypto libtestutil.a
+  DEPEND[exdatatest]=../libcrypto.a libtestutil.a
 
   SOURCE[bntest]=bntest.c
   INCLUDE[bntest]=../include ../apps/include

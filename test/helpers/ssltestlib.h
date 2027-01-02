@@ -98,4 +98,31 @@ SSL_SESSION *create_a_psk(SSL *ssl, size_t mdsize);
 int ssl_ctx_add_large_cert_chain(OSSL_LIB_CTX *libctx, SSL_CTX *sctx,
     const char *cert_file);
 
+/*
+ * An ex_data index whose callbacks give every new object an int of its own,
+ * and what they did
+ */
+typedef struct {
+    int idx;
+    int created;
+    int copied;
+    int freed;
+    int freed_without_value;
+} EX_CALLS;
+
+/**
+ * @brief Register an ex_data index whose callbacks count in |calls|.
+ * @param class_index The class, one of CRYPTO_EX_INDEX_xxx
+ * @param calls Must be zeroed, and outlive the index
+ * @returns 1 on success, 0 on failure
+ */
+int ex_calls_register(int class_index, EX_CALLS *calls);
+
+/**
+ * @brief Free the index, if there is one, so that |calls| can go away.
+ * @param class_index As passed to ex_calls_register()
+ * @param calls As passed to ex_calls_register()
+ */
+void ex_calls_unregister(int class_index, EX_CALLS *calls);
+
 #endif /* OSSL_TEST_SSLTESTLIB_H */

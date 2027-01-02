@@ -6425,6 +6425,86 @@ end:
     return testresult;
 }
 
+/*
+ * The ex_data callbacks of SSL run for a QUIC listener, for its connections
+ * and for their streams.
+ * Test 0: the index is registered after the handshake
+ * Test 1: the index is registered before any of the objects exist
+ */
+static int test_ex_data_callbacks(int idx)
+{
+    SSL_CTX *cctx = NULL, *sctx = NULL;
+    SSL *clientssl = NULL, *serverssl = NULL, *qlistener = NULL;
+    SSL *cstream = NULL, *sstream = NULL;
+    EX_CALLS ssl = { 0 };
+    int late = idx == 0, testresult = 0, ret, i;
+    size_t numbytes;
+    char buf[8];
+
+    if (!late && !ex_calls_register(CRYPTO_EX_INDEX_SSL, &ssl))
+        goto err;
+    if (!TEST_ptr(sctx = create_server_ctx())
+        || !TEST_ptr(cctx = create_client_ctx())
+        || !create_quic_ssl_objects(sctx, cctx, &qlistener, &clientssl))
+        goto err;
+
+    /* Send ClientHello and server retry */
+    for (i = 0; i < 2; i++) {
+        ret = SSL_connect(clientssl);
+        if (!TEST_int_le(ret, 0)
+            || !TEST_int_eq(SSL_get_error(clientssl, ret), SSL_ERROR_WANT_READ))
+            goto err;
+        SSL_handle_events(qlistener);
+    }
+    if (!TEST_ptr(serverssl = SSL_accept_connection(qlistener, 0))
+        || !TEST_true(create_bare_ssl_connection(serverssl, clientssl,
+            SSL_ERROR_NONE, 0, 0)))
+        goto err;
+
+    if (late && !ex_calls_register(CRYPTO_EX_INDEX_SSL, &ssl))
+        goto err;
+    /* Objects from before the registration have no value */
+    if (!TEST_int_eq(SSL_get_ex_data(qlistener, ssl.idx) == NULL, late)
+        || !TEST_int_eq(SSL_get_ex_data(clientssl, ssl.idx) == NULL, late)
+        || !TEST_int_eq(SSL_get_ex_data(serverssl, ssl.idx) == NULL, late))
+        goto err;
+
+    /* The streams are created after the registration in both cases */
+    if (!TEST_true(SSL_set_default_stream_mode(clientssl,
+            SSL_DEFAULT_STREAM_MODE_NONE))
+        || !TEST_true(SSL_set_default_stream_mode(serverssl,
+            SSL_DEFAULT_STREAM_MODE_NONE))
+        || !TEST_true(SSL_set_incoming_stream_policy(serverssl,
+            SSL_INCOMING_STREAM_POLICY_ACCEPT, 0))
+        || !TEST_ptr(cstream = SSL_new_stream(clientssl, 0))
+        || !TEST_ptr(SSL_get_ex_data(cstream, ssl.idx))
+        || !TEST_true(SSL_write_ex(cstream, "hello", 5, &numbytes)))
+        goto err;
+    SSL_handle_events(serverssl);
+    if (!TEST_ptr(sstream = SSL_accept_stream(serverssl, 0))
+        || !TEST_ptr(SSL_get_ex_data(sstream, ssl.idx))
+        || !TEST_true(SSL_read_ex(sstream, buf, sizeof(buf), &numbytes))
+        || !TEST_mem_eq(buf, numbytes, "hello", 5))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(cstream);
+    SSL_free(sstream);
+    SSL_free(serverssl);
+    SSL_free(clientssl);
+    SSL_free(qlistener);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+    /* Every value has been freed, and so has every object without one */
+    if (!TEST_int_eq(ssl.freed, ssl.created)
+        || (testresult
+            && !TEST_int_eq(ssl.freed_without_value > 0, late)))
+        testresult = 0;
+    ex_calls_unregister(CRYPTO_EX_INDEX_SSL, &ssl);
+    return testresult;
+}
+
 int setup_tests(void)
 {
     char *modulename;
@@ -6558,6 +6638,7 @@ int setup_tests(void)
     ADD_TEST(test_pending_limit);
     ADD_TEST(test_reject_pending_conn);
     ADD_TEST(test_quic_set0_bio_leak);
+    ADD_ALL_TESTS(test_ex_data_callbacks, 2);
 
     return 1;
 err:

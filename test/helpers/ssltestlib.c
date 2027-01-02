@@ -1935,3 +1935,54 @@ end:
     X509_free(chaincert);
     return ret;
 }
+
+static void ex_calls_new_cb(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+    int idx, long argl, void *argp)
+{
+    EX_CALLS *calls = argp;
+    int *val = OPENSSL_zalloc(sizeof(*val));
+
+    if (val == NULL || !CRYPTO_set_ex_data(ad, idx, val))
+        OPENSSL_free(val);
+    else
+        calls->created++;
+}
+
+/* The copy keeps its own int, which gets the value of the original */
+static int ex_calls_dup_cb(CRYPTO_EX_DATA *to, const CRYPTO_EX_DATA *from,
+    void **from_d, int idx, long argl, void *argp)
+{
+    EX_CALLS *calls = argp;
+    int *val = CRYPTO_get_ex_data(to, idx);
+
+    if (val != NULL && *from_d != NULL)
+        *val = *(int *)*from_d;
+    *from_d = val;
+    calls->copied++;
+    return 1;
+}
+
+static void ex_calls_free_cb(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+    int idx, long argl, void *argp)
+{
+    EX_CALLS *calls = argp;
+
+    if (ptr != NULL)
+        calls->freed++;
+    else
+        calls->freed_without_value++;
+    OPENSSL_free(ptr);
+}
+
+int ex_calls_register(int class_index, EX_CALLS *calls)
+{
+    calls->idx = CRYPTO_get_ex_new_index(class_index, 0, calls,
+        ex_calls_new_cb, ex_calls_dup_cb, ex_calls_free_cb);
+    return TEST_int_gt(calls->idx, 0);
+}
+
+void ex_calls_unregister(int class_index, EX_CALLS *calls)
+{
+    if (calls->idx > 0)
+        CRYPTO_free_ex_index(class_index, calls->idx);
+}

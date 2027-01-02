@@ -2226,6 +2226,114 @@ static int test_obj_stress(void)
         &test_obj_create_worker, 0, NULL);
 }
 
+#if defined(OPENSSL_THREADS) && !defined(CRYPTO_TDEBUG)
+#define EX_DATA_THREADS 4
+#define EX_DATA_OBJECTS 500
+
+/* All protected by |global_lock|; |ex_data_idx| is -1 if registering failed */
+static int ex_data_idx;
+static int ex_data_started;
+static int ex_data_live;
+static int ex_data_errors;
+
+static int ex_data_add(int *val, int amount)
+{
+    int ret;
+
+    if (!CRYPTO_THREAD_write_lock(global_lock))
+        return 0;
+    ret = *val += amount;
+    CRYPTO_THREAD_unlock(global_lock);
+    return ret;
+}
+
+static void ex_data_new_cb(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+    int idx, long argl, void *argp)
+{
+    if (CRYPTO_set_ex_data(ad, idx, &ex_data_live))
+        ex_data_add(&ex_data_live, 1);
+}
+
+static void ex_data_free_cb(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+    int idx, long argl, void *argp)
+{
+    if (ptr != NULL)
+        ex_data_add(&ex_data_live, -1);
+}
+
+static void ex_data_worker(void)
+{
+    CRYPTO_EX_DATA early, ad;
+    int i, idx = 0, errors = 0;
+
+    /* This one is created before the index, and gets a value and is freed after */
+    if (!CRYPTO_new_ex_data(CRYPTO_EX_INDEX_APP, &early, &early)) {
+        ex_data_add(&ex_data_errors, 1);
+        ex_data_add(&ex_data_started, 1);
+        return;
+    }
+    ex_data_add(&ex_data_started, 1);
+
+    for (i = 0; i < EX_DATA_OBJECTS && idx >= 0;) {
+        idx = ex_data_add(&ex_data_idx, 0);
+        if (!CRYPTO_new_ex_data(CRYPTO_EX_INDEX_APP, &ad, &ad)) {
+            errors++;
+            break;
+        }
+        /* Who knows the index must get what its callback sets */
+        if (idx > 0) {
+            if (CRYPTO_get_ex_data(&ad, idx) != &ex_data_live)
+                errors++;
+            i++;
+        }
+        CRYPTO_free_ex_data(CRYPTO_EX_INDEX_APP, &ad, &ad);
+    }
+
+    if (idx > 0) {
+        if (CRYPTO_get_ex_data(&early, idx) != NULL
+            || !CRYPTO_set_ex_data(&early, idx, &ex_data_live))
+            errors++;
+        else
+            ex_data_add(&ex_data_live, 1);
+    }
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_APP, &early, &early);
+    ex_data_add(&ex_data_errors, errors);
+}
+
+/*
+ * The first index of a class is registered while other threads create and free
+ * objects of that class. No other test here may register one for the class.
+ */
+static int test_ex_data_first_index(void)
+{
+    thread_t threads[EX_DATA_THREADS];
+    int i, idx, started = 0, ret = 1;
+
+    for (; started < EX_DATA_THREADS; started++)
+        if (!TEST_true(run_thread(&threads[started], ex_data_worker))) {
+            ret = 0;
+            break;
+        }
+    while (ex_data_add(&ex_data_started, 0) < started)
+        OSSL_sleep(1);
+
+    idx = CRYPTO_get_ex_new_index(CRYPTO_EX_INDEX_APP, 0, NULL, ex_data_new_cb,
+        NULL, ex_data_free_cb);
+    if (!TEST_int_gt(idx, 0)) {
+        idx = -1;
+        ret = 0;
+    }
+    ex_data_add(&ex_data_idx, idx);
+
+    for (i = 0; i < started; i++)
+        if (!TEST_true(wait_for_thread(threads[i])))
+            ret = 0;
+    if (!TEST_int_eq(ex_data_errors, 0) || !TEST_int_eq(ex_data_live, 0))
+        ret = 0;
+    return ret;
+}
+#endif
+
 typedef enum OPTION_choice {
     OPT_ERR = -1,
     OPT_EOF = 0,
@@ -2323,6 +2431,9 @@ int setup_tests(void)
     ADD_TEST(test_x509_store);
     ADD_TEST(test_x509_self_signed);
     ADD_TEST(test_obj_stress);
+#if defined(OPENSSL_THREADS) && !defined(CRYPTO_TDEBUG)
+    ADD_TEST(test_ex_data_first_index);
+#endif
     return 1;
 }
 
